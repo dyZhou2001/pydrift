@@ -1,0 +1,7 @@
+{
+  "num_workers": 2,
+  "runs_dir": "runs",
+  "base_simfile": "base_run/simfile.sim",
+  "activation_config": "configs/activation_config.json",
+  "max_steps": 500
+}

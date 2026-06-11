@@ -1,324 +1,522 @@
-# Python CarSim Environment
+# python_carsim_env 2-worker 并行强化学习扩展版
 
-一个基于 CarSim/VehicleSim 的 Python 强化学习环境封装，提供类似 OpenAI Gym 的接口，支持车辆动力学仿真与自动控制算法开发。
+本仓库是基于原始 `python_carsim_env` 项目的 fork 扩展版本。原项目的核心思路是：通过 Python `ctypes` 调用 CarSim / VehicleSim 的 VS Solver DLL，将 CarSim 工况封装为类似 Gym 的强化学习环境。本 fork 在此基础上进一步补充了 **多进程并行仿真、worker 文件隔离、rollout 数据采集、自动 episode reset 以及 SAC 训练骨架**。
 
-## 项目概述
+当前已经验证的稳定基线是：
 
-本项目将 CarSim 车辆仿真器封装为 Python 环境，通过 ctypes 调用 CarSim 的 C API，实现高性能的车辆动力学仿真。项目包含：
+```text
+CarSim 2024.1 + Python + VS Solver DLL
+2-worker multiprocessing parallel simulation
+inner_steps = 40
+steps = 1000
+return_code = 0
+```
 
-- **CarSim 环境封装** (`carsim_env.py`): 提供 Gym 风格的 `reset()` / `step()` 接口
-- **VS Solver 接口** (`vs_solver.py`): 底层 CarSim DLL 调用封装
-- **传统控制器** (`simple_controller.py`): PID 路径跟踪控制器
-- **强化学习训练** (`train_carsim_sac_v3.py`): 基于 SAC 算法的路径跟踪训练脚本
-- **SAC 算法实现** (`SACModule.py`): Soft Actor-Critic 强化学习算法模块
+在当前本地 CarSim / license / solver 运行环境下，3-worker 或 4-worker 可能在 reset / solver 初始化阶段阻塞。因此，本 fork 将 **2-worker** 作为当前稳定并行基线。
 
-## 核心特性
+---
 
-### 性能优化
-1. **零拷贝 NumPy 视图**:  使用 `np.ctypeslib.as_array()` 直接映射 ctypes 缓冲区，避免数据拷贝
-2. **持久化缓冲区**: ctypes 数组在 `reset()` 后复用，减少内存分配开销
-3. **批量积分步**:  `control_step(action, inner_steps)` 支持一个控制动作执行多个仿真步，减少 Python 层调用
-4. **向量化赋值**: 使用 NumPy `copyto()` 进行动作写入，避免 Python 循环
+## 1. 与原项目的关系
 
-### 接口设计
-- **Gym 兼容**: 类 OpenAI Gym 接口，易于集成现有 RL 框架
-- **灵活的动作空间**: 支持任意长度的动作序列，自动截断或补零
-- **丰富的观测空间**: 直接访问 CarSim 的导出变量
-- **错误处理**: 完善的 VS Solver 错误信息捕获与分类
+原项目已经提供了单 CarSim 环境调用和 SAC 训练的基本框架。本 fork 的主要扩展包括：
 
-## 环境准备
+```text
+1. 保留原项目的 CarSimEnv / VS Solver DLL 调用思路；
+2. 增加多进程 worker，并为每个 worker 准备独立 simfile / Run_all.par / output；
+3. 增加 vector_env，用于主进程统一管理多个 CarSim worker；
+4. 增加自动 episode reset，避免某个 worker 提前结束后导致并行采样中断；
+5. 增加 rollout / replay buffer；
+6. 增加随机 rollout 采集脚本；
+7. 增加 2-worker SAC 训练入口；
+```
 
-### 系统要求
-- Windows 操作系统（CarSim 需要）
-- Python 3.7+
-- CarSim/VehicleSim 许可证
+本项目不是重写 CarSim 车辆动力学模型，而是把 CarSim 作为仿真后端，由 Python 负责控制输入、状态读取、并行调度和强化学习训练。
 
-### 依赖安装
-```bash
+---
+
+## 2. 当前功能状态
+
+### 已完成
+
+```text
+✓ Python 调用 CarSim 2024.1 VS Solver DLL
+✓ 单环境 reset / step / control_step
+✓ 从 simfile 定位 DLLFILE 和 Run_all.par
+✓ 多 worker 独立运行目录生成
+✓ 2-worker 多进程并行仿真
+✓ worker 结果 timeout 检查
+✓ 自动 episode reset
+✓ rollout / replay buffer
+✓ 随机 rollout 采集
+✓ SAC baseline 训练脚本
+```
+
+### 当前限制
+
+```text
+1. 当前稳定并发基线为 2-worker；
+2. 3/4-worker 在当前本地环境下可能阻塞；
+3. 默认 reward 和 observation adapter 只是 baseline，需要根据实际 Export 顺序修改；
+4. simfile.sim、Run_all.par 和 worker 输出均为本机运行时文件，不应提交到 Git；
+5. 本项目依赖本机已安装且可授权运行的 CarSim / VehicleSim。
+```
+
+---
+
+## 3. 目录结构
+
+```text
+python_carsim_env/
+  carsim_env.py                 # 单 CarSim 环境封装，提供 reset / step / control_step
+  vs_solver.py                  # VS Solver DLL / C API 的 ctypes 封装
+  simple_controller.py          # 原项目中的简单控制器
+  SACModule.py                  # SAC 网络和 agent 实现
+  train_carsim_sac_v3.py        # 原项目单环境 SAC 训练脚本
+
+  configs/
+    activation_config.json      # Import / Export 显式激活配置模板
+    parallel_config.json        # 并行配置示例
+
+  tools/
+    check_config.py             # 检查 simfile、DLL、Run_all.par 和 I/O 数量
+    check_single_env.py         # 单 worker 环境测试
+    make_run_all_from_simfile.py# 生成单个 worker 运行目录
+    prepare_workers.py          # 批量生成 worker 运行目录
+
+  parallel/
+    worker_env.py               # 子进程 worker 逻辑
+    vector_env.py               # 主进程并行环境管理器
+    run_parallel_smoke_test.py  # 并行仿真 smoke test
+    collect_rollouts.py         # 随机策略 rollout 采集
+    train_parallel_sac.py       # 2-worker SAC 训练入口
+
+  rl/
+    replay_buffer.py            # rollout / replay buffer
+    carsim_sac_adapter.py       # CarSim obs/action 与 SAC 之间的适配
+
+  README.md                     # 当前说明文档
+  LICENSE
+```
+
+运行时会额外使用或生成以下目录：
+
+```text
+base_run/simfile.sim            # 用户从 CarSim 导出的当前工况 simfile
+runs/worker_*/                  # 自动生成的 worker 运行目录
+rollouts/                       # 采集的 rollout 数据
+logs/                           # 训练日志
+saves/                          # 模型权重与 replay buffer 保存结果
+checkpoints/                    # 中间检查点
+```
+
+---
+
+## 4. 环境要求
+
+### 软件要求
+
+```text
+Windows
+CarSim / VehicleSim 2024.1 或兼容版本
+64-bit Python
+有效 CarSim / VehicleSim license
+```
+
+注意：如果使用的是 `carsim_64.dll`，Python 也必须是 64 位。
+
+检查 Python 位数：
+
+```powershell
+python -c "import platform; print(platform.architecture())"
+```
+
+期望输出包含：
+
+```text
+64bit
+```
+
+### Python 依赖
+
+建议使用虚拟环境：
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+```
+
+安装常用依赖：
+
+```powershell
 pip install numpy torch gymnasium tensorboard
 ```
 
-### 仿真文件
-确保有有效的 CarSim 仿真文件 (`*.sim`)，包含：
-- 车辆模型配置
-- 场景设置（道路、环境等）
-- 时间步长参数（`t_start`, `t_stop`, `t_step`）
-- 输入/输出变量定义（Import/Export 变量）
+如果你有自己的 `requirements.txt`，也可以使用：
 
-## 快速开始
-
-### 基础使用示例
-
-```python
-from carsim_env import CarSimEnv
-
-# 创建环境
-sim_path = r"./simfile.sim"
-env = CarSimEnv(sim_path)
-
-# 重置环境并获取初始观测
-obs = env.reset()
-print("初始观测 (前6个变量):", obs[:6])
-
-# 执行单步
-action = [0.2, 0.0, 0.1]  # [油门, 刹车, 转向角]
-obs, reward, done, info = env.step(action)
-
-# 关闭环境
-env.close()
+```powershell
+pip install -r requirements.txt
 ```
 
-### 多步控制周期（推荐）
+---
 
-```python
-from carsim_env import CarSimEnv
+## 5. CarSim 工况准备
 
-sim_path = r"./simfile.sim"
-control_dt = 0.1  # 控制周期 100ms
+在 CarSim GUI / VS Browser 中准备一个可运行工况，并确认其中已经配置好 Import / Export。
 
-env = CarSimEnv(sim_path)
-obs = env.reset()
+本 fork 当前验证过的典型配置为：
 
-# 计算每个控制周期需要多少个仿真步
-t_step = env.config['t_step']
-inner_steps = max(1, int(round(control_dt / t_step)))
-
-done = False
-while not done:
-    # 根据观测选择动作
-    action = [0.2, 0.0, 0.1]  # 示例动作
-    
-    # 执行 inner_steps 个仿真步
-    obs, reward, done, info = env.control_step(action, inner_steps)
-    
-    if info. get('error'):
-        print('仿真错误:', info['error'])
-        break
-
-env.close()
+```text
+n_import = 3
+n_export = 6
+t_step = 0.0005 s
 ```
 
-### 使用简单控制器
+其中 `n_import = 3` 通常对应类似：
 
-```python
-from carsim_env import CarSimEnv
-from simple_controller import SimplePathFollower
-
-sim_path = r"./simfile.sim"
-control_dt = 0.01
-target_speed = 50  # km/h
-
-env = CarSimEnv(sim_path)
-controller = SimplePathFollower()
-
-obs = env.reset()
-controller.reset()
-
-t_step = env.config['t_step']
-inner_steps = max(1, int(round(control_dt / t_step)))
-
-done = False
-while not done:
-    # 从观测中提取状态
-    lateral_error = obs[4]  # 横向误差
-    current_speed = obs[5]  # 当前车速
-    
-    # 计算控制动作
-    throttle, brake, steering = controller.control(
-        current_speed, target_speed, lateral_error, dt=control_dt
-    )
-    
-    action = [throttle, brake, steering]
-    obs, reward, done, info = env.control_step(action, inner_steps)
-
-env.close()
+```text
+throttle / brake / steer
 ```
 
-## API 详解
+但具体变量名和顺序必须以你的 `Run_all.par` 为准。
 
-### CarSimEnv 类
+将 CarSim 导出的 simfile 放到：
 
-#### 主要方法
-
-**`__init__(sim_path:  str)`**
-- 初始化环境，加载 CarSim DLL
-- `sim_path`: CarSim 仿真文件路径 (`.sim` 文件)
-
-**`reset() -> Tuple[float, ...]`**
-- 重置仿真到初始状态
-- 返回初始观测（Export 变量元组）
-
-**`step(action:  Sequence[float]) -> Tuple[Tuple[float, ...], float, bool, dict]`**
-- 执行单个仿真步（调用 `control_step(action, inner_steps=1)`）
-- 返回:  `(obs, reward, done, info)`
-
-**`control_step(action: Sequence[float], inner_steps: int) -> Tuple[Tuple[float, ...], float, bool, dict]`**
-- 推荐使用：用一个动作执行多个仿真步
-- `action`: 控制输入序列
-- `inner_steps`: 内部积分步数
-- 返回: `(obs, reward, done, info)`
-
-**`observation() -> Tuple[float, ...]`**
-- 返回当前观测值的快照
-
-**`close()`**
-- 终止当前仿真
-
-#### 属性
-
-- `import_np`: NumPy 数组视图，映射输入变量（零拷贝）
-- `export_np`: NumPy 数组视图，映射输出变量（零拷贝）
-- `import_vars`: 输入变量的 Python 列表（用于调试）
-- `export_vars`: 输出变量的 Python 列表（每步同步）
-- `config`: 仿真配置字典（包含 `t_start`, `t_stop`, `t_step`, `n_import`, `n_export`）
-
-### 动作空间
-
-动作为任意长度的序列：
-- 前 `n_import` 个元素写入 CarSim 的 Import 变量
-- 超出部分被忽略
-- 不足部分补零
-- 标量会被广播到第一个输入变量
-
-示例：
-```python
-# 完整动作
-action = [0.2, 0.0, 0.1]  # [油门, 刹车, 转向]
-
-# 标量动作（仅控制第一个输入）
-action = 0.5
-
-# 过长动作（自动截断）
-action = [0.2, 0.0, 0.1, 0.0, 0.0]  # 多余的被忽略
+```text
+base_run/simfile.sim
 ```
 
-### 观测空间
+如果目录不存在，请先创建：
 
-观测为 `n_export` 长度的浮点数元组，对应 CarSim 的 Export 变量。
-
-常见变量（顺序取决于 `.sim` 文件配置）：
-- 时间 (s)
-- X/Y 位置 (m)
-- 车速 (km/h)
-- 横向偏差 (m)
-- 航向角偏差 (rad)
-- 行驶距离 (m)
-- ...
-
-### Info 字典
-
-```python
-info = {
-    'return_code': 0,        # VS Solver 返回码（0=继续，非0=停止）
-    'error': ".. .",          # 错误信息（仅当发生错误时）
-    'end_reason': "..."      # 停止原因（正常结束时）
-}
+```powershell
+mkdir base_run
+mkdir runs
 ```
 
-## 强化学习训练
+---
 
-### SAC 算法训练示例
+## 6. 单环境检查流程
 
-```bash
-python train_carsim_sac_v3.py --sim-path ./simfile.sim --episodes 1000
+### 6.1 检查 base simfile
+
+```powershell
+python tools\check_config.py --simfile base_run\simfile.sim
 ```
 
-### 训练脚本特性
+期望看到类似：
 
-**观测空间设计 (v3)**:
-- 不包含行驶距离 `s`，避免策略记忆特定位置
-- 包含上一帧动作 `[lon_prev, steer_prev]`，提供历史信息
-- 观测向量:  `[lat_n, spd_n, tgt_spd_n, lon_prev, steer_prev]`
-  - `lat_n`: 横向误差归一化 ∈ [-1, 1]
-  - `spd_n`: 车速归一化 ∈ [-1, 1] (0~160 km/h)
-  - `tgt_spd_n`: 目标车速归一化 ∈ [-1, 1]
-  - `lon_prev`, `steer_prev`: 上一帧动作 ∈ [-1, 1]
-
-**动作空间**:
-- 2 维连续动作 ∈ [-1, 1]²
-- `action[0]`: 纵向控制 (lon)
-  - `lon ≥ 0`: `throttle = lon`, `brake = 0`
-  - `lon < 0`: `throttle = 0`, `brake = -lon * 10.0`
-- `action[1]`: 转向控制 (steer_raw)
-  - `steer = steer_raw * 540.0` (度)
-
-**奖励设计**:
-- 前进距离奖励
-- 车道保持奖励（横向误差惩罚）
-- 速度跟踪奖励
-- 动作平滑性惩罚
-- 低速惩罚
-
-## 性能建议
-
-1. **使用 `control_step()` 而非 `step()`**: 减少 Python-C 边界调用
-2. **直接读取 `export_np`**: 避免频繁访问 `export_vars` 列表
-3. **批量控制**: 设置合理的 `control_dt` 与 `inner_steps`
-4. **减少打印**: 避免在主循环中打印大量信息
-
-## 常见问题
-
-### Q: 初始状态非零？
-**A**:  可能是：
-- 二次运行时 DLL 状态未清零（尝试重启 Python 进程）
-- 许可证错误导致初始化失败（检查 `info['error']`）
-- CarSim 模型本身的初始状态设置
-
-### Q: 过早 `done=True`？
-**A**: 检查：
-- `info['error']` 是否包含许可证提示
-- CarSim License Manager 是否正常运行
-- 仿真文件中的停止条件（事件、时间限制等）
-
-### Q: 性能不佳？
-**A**: 优化建议：
-- 使用 `control_step()` 批量执行多步
-- 减少 Python 层的数据转换
-- 直接使用 `export_np` 读取观测
-- 减少不必要的列表拷贝
-
-### Q: 如何自定义动作/观测？
-**A**: 
-- 修改 `.sim` 文件中的 Import/Export 变量定义
-- 在外部包装 `CarSimEnv` 进行预处理/后处理
-- 参考 `train_carsim_sac_v3.py` 中的 `CarSimGymWrapperV3` 示例
-
-## 项目结构
-
-```
-python_carsim_env/
-├── carsim_env. py              # 主环境封装
-├── vs_solver. py               # VS Solver API 接口
-├── simple_controller. py       # PID 控制器
-├── SACModule.py              # SAC 算法实现
-├── train_carsim_sac_v3.py    # SAC 训练脚本
-├── simfile.sim               # CarSim 仿真文件（示例）
-└── README.md                 # 本文档
+```text
+get_api: True
+configuration: {'n_import': 3, 'n_export': 6, 't_start': 0.0, 't_stop': ..., 't_step': 0.0005}
 ```
 
-## 扩展建议
+如果出现：
 
-1. **自定义奖励函数**:  在外部根据 `export_np` 计算奖励
-2. **动作归一化**: 新增包装器在调用 `control_step()` 前转换动作
-3. **数据记录**: 批量收集 `export_np.copy()` 用于训练或分析
-4. **多智能体**:  支持多车仿真（需要 CarSim 多车配置）
-5. **域随机化**: 随机化车辆参数、道路条件等
+```text
+n_import = 0
+n_export = 0
+t_step = 0
+```
 
-## 参考资料
+通常说明：
 
-- [CarSim 官方文档](https://www.carsim.com/)
-- [OpenAI Gym 文档](https://gymnasium.farama.org/)
-- [Soft Actor-Critic 论文](https://arxiv.org/abs/1812.05905)
+```text
+1. simfile 没有指向真实 Run_all.par；
+2. Run_all.par 不是 CarSim 真实导出的文件；
+3. Import / Export 配置被误删或变量名错误；
+4. DLLFILE 路径不可用。
+```
 
-## 许可证
+### 6.2 检查 Import / Export 顺序
 
-- `vs_solver.py`: Copyright (c) 2019-2020, Mechanical Simulation Corporation
-- 其他代码:  请查看仓库许可证文件
+```powershell
+Select-String -Path base_run\simfile.sim -Pattern "INPUT","DLLFILE"
+```
 
-## 贡献
+找到 `INPUT` 指向的 `Run_all.par` 后，检查：
 
-欢迎提交 Issue 和 Pull Request！
+```powershell
+Select-String -Path C:\path\to\your\Run_all.par -Pattern "^\s*IMPORT\s+","^\s*EXPORT\s+"
+```
 
-## 联系方式
+Import / Export 的顺序非常重要：
 
-如有问题，请在 GitHub 仓库中创建 Issue。
+```text
+第 1 个 IMPORT -> action[0]
+第 2 个 IMPORT -> action[1]
+第 3 个 IMPORT -> action[2]
+
+第 1 个 EXPORT -> obs[0]
+第 2 个 EXPORT -> obs[1]
+...
+```
+
+后续 reward、observation adapter 和控制器都需要基于这个顺序修改。
+
+---
+
+## 7. 生成 2-worker 运行目录
+
+推荐默认使用 `--no-activate`，即只复制原始 `Run_all.par`，不覆盖 CarSim 已经生成好的 Import / Export。
+
+```powershell
+python tools\prepare_workers.py `
+  --simfile base_run\simfile.sim `
+  --activation configs\activation_config.json `
+  --runs-dir runs `
+  --num-workers 2 `
+  --no-activate
+```
+
+生成结果：
+
+```text
+runs/
+  worker_00/
+    simfile.sim
+    Run_all.par
+    io_map.yaml
+    generation_report.json
+    output/
+
+  worker_01/
+    simfile.sim
+    Run_all.par
+    io_map.yaml
+    generation_report.json
+    output/
+```
+
+如果你已经确认 `configs/activation_config.json` 中的 Import / Export 变量名完全正确，可以选择显式激活：
+
+```powershell
+python tools\prepare_workers.py `
+  --simfile base_run\simfile.sim `
+  --activation configs\activation_config.json `
+  --runs-dir runs `
+  --num-workers 2 `
+  --clean-existing-io
+```
+
+但在一般情况下，建议优先使用 `--no-activate`。
+
+---
+
+## 8. 检查每个 worker
+
+```powershell
+python tools\check_config.py --simfile runs\worker_00\simfile.sim
+python tools\check_config.py --simfile runs\worker_01\simfile.sim
+```
+
+两个 worker 都应返回有效配置：
+
+```text
+n_import = 3
+n_export = 6
+t_step = 0.0005
+```
+
+然后单独测试一个 worker：
+
+```powershell
+python tools\check_single_env.py `
+  --worker-dir runs\worker_00 `
+  --steps 10 `
+  --control-dt 0.02
+```
+
+如果单 worker 测试失败，不要继续并行测试。
+
+---
+
+## 9. 2-worker 并行仿真测试
+
+当前推荐设置：
+
+```text
+num_workers = 2
+inner_steps = 40
+```
+
+运行：
+
+```powershell
+python parallel\run_parallel_smoke_test.py `
+  --runs-dir runs `
+  --num-workers 2 `
+  --steps 1000 `
+  --max-steps 5000 `
+  --inner-steps 40
+```
+
+如果运行到：
+
+```text
+step: 999 worker: 0 ... reward: 0.0 done: False info: {'return_code': 0}
+step: 999 worker: 1 ... reward: 0.0 done: False info: {'return_code': 0}
+```
+
+说明 2-worker 并行仿真测试通过。
+
+因为：
+
+```text
+1000 × 40 × 0.0005 s = 20 s
+```
+
+所以这相当于验证了每个 worker 约 20 秒的仿真时间。
+
+---
+
+## 10. 关于 3/4-worker
+
+在当前本地环境中，3-worker 或 4-worker 可能出现：
+
+```text
+Timeout while waiting for workers. received=2/3, alive=[True, True, True], exitcodes=[None, None, None]
+```
+
+这表示主进程只收到 2 个 worker 的 reset 结果，第 3 个 worker 进程仍然存在但没有返回。这个现象更像是 CarSim / VS Solver / license / native 初始化阶段的阻塞，而不是普通 Python 异常。
+
+因此当前文档将稳定基线定义为：
+
+```text
+2-worker parallel simulation baseline
+```
+
+如果你的 CarSim license 和运行环境支持更多并发，可以自行测试更大的 `--num-workers`。
+
+---
+
+## 11. 采集 rollout 数据
+
+在不训练 SAC 的情况下，可以先使用随机策略采集 rollout，验证并行采样和数据保存是否正常：
+
+```powershell
+python parallel\collect_rollouts.py `
+  --runs-dir runs `
+  --num-workers 2 `
+  --steps 1000 `
+  --max-steps 500 `
+  --inner-steps 40 `
+  --out rollouts\random_sac_rollout.npz
+```
+
+输出：
+
+```text
+rollouts/random_sac_rollout.npz
+```
+
+该文件包含：
+
+```text
+obs
+actions
+rewards
+next_obs
+dones
+```
+
+---
+
+## 12. SAC 并行训练
+
+训练入口：
+
+```text
+parallel/train_parallel_sac.py
+```
+
+初次建议先用较小步数验证流程：
+
+```powershell
+python parallel\train_parallel_sac.py `
+  --runs-dir runs `
+  --num-workers 2 `
+  --total-steps 2000 `
+  --warmup-steps 500 `
+  --batch-size 256 `
+  --max-steps 500 `
+  --inner-steps 40 `
+  --device auto
+```
+
+确认流程可运行后，再加大训练步数：
+
+```powershell
+python parallel\train_parallel_sac.py `
+  --runs-dir runs `
+  --num-workers 2 `
+  --total-steps 50000 `
+  --warmup-steps 2000 `
+  --batch-size 256 `
+  --max-steps 500 `
+  --inner-steps 40 `
+  --device auto
+```
+
+默认输出：
+
+```text
+logs/sac_parallel/
+saves/sac_carsim_final.pth
+saves/replay_final.npz
+```
+
+---
+
+## 13. Observation / Action 适配说明
+
+### SAC 动作
+
+当前 SAC 使用 2 维连续动作：
+
+```text
+sac_action = [lon, steer_raw] ∈ [-1, 1]^2
+```
+
+再映射到 CarSim 3 维 Import：
+
+```text
+lon >= 0: throttle = lon, brake = 0
+lon <  0: throttle = 0,   brake = -lon * brake_gain
+steer = steer_raw * steer_scale
+```
+
+默认参数：
+
+```text
+steer_scale = 540.0
+brake_gain = 10.0
+```
+
+这些参数需要根据你的 CarSim Import 单位修改。
+
+### SAC 观测
+
+当前 baseline adapter 默认使用：
+
+```text
+raw_obs[lateral_index]
+raw_obs[speed_index]
+target_speed
+previous_action
+```
+
+默认参数为：
+
+```text
+lateral_index = 4
+speed_index = 5
+target_speed = 50.0
+```
+
+这只是一个 baseline。请务必根据真实 Export 顺序修改：
+
+```powershell
+Select-String -Path runs\worker_00\Run_all.par -Pattern "^\s*EXPORT\s+"
+```
+
+---

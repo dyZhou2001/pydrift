@@ -1,0 +1,63 @@
+{
+  "imports": [
+    {
+      "name": "throttle",
+      "variable": "IMP_THROTTLE_ENGINE",
+      "mode": "REPLACE",
+      "initial": 0.0,
+      "units": "ratio",
+      "min": 0.0,
+      "max": 1.0
+    },
+    {
+      "name": "brake",
+      "variable": "IMP_PCON_BK",
+      "mode": "REPLACE",
+      "initial": 0.0,
+      "units": "ratio",
+      "min": 0.0,
+      "max": 1.0
+    },
+    {
+      "name": "steer",
+      "variable": "IMP_STEER_SW",
+      "mode": "REPLACE",
+      "initial": 0.0,
+      "units": "deg",
+      "min": -540.0,
+      "max": 540.0
+    }
+  ],
+  "exports": [
+    {
+      "name": "time",
+      "variable": "T",
+      "units": "s"
+    },
+    {
+      "name": "speed",
+      "variable": "VX",
+      "units": "km/h"
+    },
+    {
+      "name": "x",
+      "variable": "XO",
+      "units": "m"
+    },
+    {
+      "name": "y",
+      "variable": "YO",
+      "units": "m"
+    },
+    {
+      "name": "yaw",
+      "variable": "YAW",
+      "units": "deg"
+    },
+    {
+      "name": "yaw_rate",
+      "variable": "AVZ",
+      "units": "deg/s"
+    }
+  ]
+}
